@@ -25,25 +25,39 @@ def load_model():
 def preprocess_image(image: Image.Image) -> np.ndarray:
     """
     Convert PIL image to model input:
-    - RGB
-    - resized
+    - Grayscale (1 channel)
+    - resized to IMG_SIZE
     - scaled to [0, 1]
-    - shape (1, H, W, C)
+    - shape (1, H, W, 1)
     """
-    img = image.convert("RGB")
+    img = image.convert("L")                 # model trained on 1-channel images
     img = img.resize(IMG_SIZE)
-    img_array = np.array(img).astype("float32") / 255.0
+    img_array = np.array(img).astype("float32") / 255.0  # (H, W)
+
+    # add channel dimension -> (H, W, 1)
+    if img_array.ndim == 2:
+        img_array = np.expand_dims(img_array, axis=-1)
+
+    # add batch dimension -> (1, H, W, 1)
     img_array = np.expand_dims(img_array, axis=0)
     return img_array
 
-def predict_pneumonia_prob(model, img_array: np.ndarray) -> float:
+
+def predict_pneumonia_prob(model, img_array: np.ndarray):
     """
-    Returns pneumonia probability as float in [0, 1].
+    Run model prediction and return:
+      - p_pneu  = P(Pneumonia)
+      - p_norm  = P(Normal)
+
+    NOTE: In your training:
+        0 = Pneumonia
+        1 = Normal
+    With sigmoid output, the model predicts P(y=1 | x) = P(Normal).
     """
     preds = model.predict(img_array, verbose=0)
-    # assumes a single sigmoid output
-    prob = float(preds[0][0])
-    return prob
+    p_normal = float(preds[0][0])       # model output = P(Normal)
+    p_pneu = 1.0 - p_normal             # so P(Pneumonia) = 1 - P(Normal)
+    return p_pneu, p_normal
 
 # -----------------------------
 # FUZZY LOGIC HELPERS
@@ -87,7 +101,7 @@ def fuzzy_risk(p_pneu: float, spo2: float):
     """
     Simple fuzzy inference:
     Inputs:
-      p_pneu in [0, 1]
+      p_pneu in [0, 1]  (P(Pneumonia))
       spo2 in [80, 100]
     Output:
       risk_score in [0, 1], risk_label, explanations (list of rules that fired)
@@ -115,7 +129,7 @@ def fuzzy_risk(p_pneu: float, spo2: float):
     strength = min(p_low, spo2_normal)
     if strength > 0:
         rules.append((
-            "Low model probability AND normal SpO₂ → Low risk",
+            "Low model P(Pneumonia) AND normal SpO₂ → Low risk",
             RISK_LOW,
             strength
         ))
@@ -124,7 +138,7 @@ def fuzzy_risk(p_pneu: float, spo2: float):
     strength = min(p_med, spo2_normal)
     if strength > 0:
         rules.append((
-            "Medium model probability AND normal SpO₂ → Medium risk",
+            "Medium model P(Pneumonia) AND normal SpO₂ → Medium risk",
             RISK_MED,
             strength
         ))
@@ -133,7 +147,7 @@ def fuzzy_risk(p_pneu: float, spo2: float):
     strength = min(p_high, spo2_normal)
     if strength > 0:
         rules.append((
-            "High model probability AND normal SpO₂ → High risk",
+            "High model P(Pneumonia) AND normal SpO₂ → High risk",
             RISK_HIGH,
             strength
         ))
@@ -142,7 +156,7 @@ def fuzzy_risk(p_pneu: float, spo2: float):
     strength = min(p_med, spo2_low)
     if strength > 0:
         rules.append((
-            "Medium model probability AND low SpO₂ → High risk",
+            "Medium model P(Pneumonia) AND low SpO₂ → High risk",
             RISK_HIGH,
             strength
         ))
@@ -151,7 +165,7 @@ def fuzzy_risk(p_pneu: float, spo2: float):
     strength = min(p_high, spo2_low)
     if strength > 0:
         rules.append((
-            "High model probability AND low SpO₂ → Very high risk",
+            "High model P(Pneumonia) AND low SpO₂ → Very high risk",
             RISK_VHIGH,
             strength
         ))
@@ -159,7 +173,7 @@ def fuzzy_risk(p_pneu: float, spo2: float):
     if not rules:
         # fallback: no rule fired
         risk_score = p_pneu
-        explanations = ["No fuzzy rules fired; risk falls back to model probability."]
+        explanations = ["No fuzzy rules fired; risk falls back to P(Pneumonia)."]
     else:
         # Defuzzification via weighted average
         num = sum(risk_value * strength for _, risk_value, strength in rules)
@@ -195,7 +209,8 @@ def make_gradcam_heatmap(img_array, model, last_conv_layer_name):
 
     with tf.GradientTape() as tape:
         conv_outputs, predictions = grad_model(img_array)
-        loss = predictions[:, 0]  # for binary classification
+        # model output is P(Normal); we want saliency for Pneumonia = 1 - P(Normal)
+        loss = 1.0 - predictions[:, 0]
 
     grads = tape.gradient(loss, conv_outputs)
     pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
@@ -243,6 +258,8 @@ def main():
         **Educational demo only – not for clinical use.**  
         This app combines a trained CNN for chest X-ray classification
         with a fuzzy-logic layer to produce a risk score and explanation.
+
+        Training label encoding: **0 = Pneumonia, 1 = Normal**.
         """
     )
 
@@ -254,7 +271,7 @@ def main():
     show_gradcam = st.sidebar.checkbox("Show Grad-CAM heatmap", value=True)
 
     st.sidebar.markdown("---")
-    st.sidebar.markdown("Model path: `{}`".format(MODEL_PATH))
+    st.sidebar.markdown(f"Model path: `{MODEL_PATH}`")
 
     # File uploader
     uploaded_file = st.file_uploader(
@@ -271,7 +288,7 @@ def main():
 
         # Preprocess and predict
         img_array = preprocess_image(image)
-        p_pneu = predict_pneumonia_prob(model, img_array)
+        p_pneu, p_normal = predict_pneumonia_prob(model, img_array)
 
         # Fuzzy inference
         risk_score, risk_label, explanations = fuzzy_risk(p_pneu, spo2)
@@ -280,10 +297,8 @@ def main():
 
         with col1:
             st.subheader("Model Output")
-            st.metric(
-                label="Pneumonia probability (CNN)",
-                value=f"{p_pneu:.3f}"
-            )
+            st.metric("P(Pneumonia) (CNN)", f"{p_pneu:.3f}")
+            st.metric("P(Normal) (CNN)", f"{p_normal:.3f}")
             st.write(f"SpO₂ (input to fuzzy logic): **{spo2}%**")
 
         with col2:
@@ -297,7 +312,7 @@ def main():
 
         # Show Grad-CAM
         if show_gradcam:
-            st.subheader("Grad-CAM (model attention)")
+            st.subheader("Grad-CAM (model attention for Pneumonia)")
             try:
                 heatmap = make_gradcam_heatmap(
                     img_array, model, LAST_CONV_LAYER_NAME
@@ -317,10 +332,11 @@ def main():
             for ex in explanations:
                 st.write(f"- {ex}")
         else:
-            st.write("No rules fired – falling back to model probability only.")
+            st.write("No rules fired – falling back to P(Pneumonia).")
 
     else:
         st.info("Please upload a chest X-ray image to begin.")
 
 if __name__ == "__main__":
     main()
+
